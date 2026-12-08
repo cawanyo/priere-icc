@@ -372,7 +372,7 @@ export function UserNightBoard() {
                   const isTaken = !!schedule && !!schedule.user;
                   const isMe = schedule?.userId === userId;
                   const slotKey = `${selectedDay.toISOString()}-${hour}`;
-                  const isToggling = togglingSlot === slotKey;
+                  const isToggling = false;// togglingSlot === slotKey;
                   const nextHour = `${parseInt(hour) + 1}`.padStart(2, "0") + ":00";
 
                   return (
