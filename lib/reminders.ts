@@ -350,7 +350,9 @@ export async function triggerBackgroundReminderCheck(): Promise<void> {
   if (now - lastBackgroundCheck < 10 * 60 * 1000) return;
   lastBackgroundCheck = now;
 
-  sendScheduledReminders().catch((err) => {
+  try {
+    await sendScheduledReminders();
+  } catch (err) {
     console.warn("[Reminders] Erreur vérification d'arrière-plan:", err);
-  });
+  }
 }

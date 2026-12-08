@@ -6,7 +6,11 @@ import { Download, X, Share, PlusSquare, Bell, Check, Loader2 } from "lucide-rea
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import { urlBase64ToUint8Array } from "@/lib/utils";
-import { savePushSubscription, sendTestPushNotification } from "@/app/actions/push-subscription";
+import {
+  savePushSubscription,
+  sendTestPushNotification,
+  getPushPublicKey,
+} from "@/app/actions/push-subscription";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -16,13 +20,25 @@ interface BeforeInstallPromptEvent extends Event {
 const DEFAULT_VAPID_PUBLIC_KEY =
   "BGZYRSOOiM424bgqk0oHsYqcDNYtWpMwbXpAcUk5DT98o3cL1nmHke_gfOSBI9dLdshvfgj9cM-xyc8BwYMNXag";
 
-function getVapidPublicKey(): string {
-  const envKey = (process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "").trim().replace(/^["']|["']$/g, "");
-  if (envKey.length >= 80 && !envKey.includes("votre_")) {
-    return envKey;
+// La clé est demandée au serveur pour être certaine qu'elle correspond à la clé privée qui signe les envois.
+// (Une clé NEXT_PUBLIC_* figée au build peut différer de celle du serveur → Apple/Google rejettent en 403.)
+let cachedVapidKey: string | null = null;
+async function getVapidPublicKey(): Promise<string> {
+  if (cachedVapidKey) return cachedVapidKey;
+  try {
+    const key = await getPushPublicKey();
+    if (key) {
+      cachedVapidKey = key;
+      return key;
+    }
+  } catch {
+    // repli ci-dessous
   }
   return DEFAULT_VAPID_PUBLIC_KEY;
 }
+
+// Évite plusieurs synchronisations silencieuses simultanées (bannière, profil, cloche, retour au premier plan)
+let silentSyncInFlight: Promise<{ success: boolean; message?: string }> | null = null;
 
 // Options d'abonnement aux notifications push
 export interface SubscribeOptions {
@@ -33,6 +49,20 @@ export interface SubscribeOptions {
 
 // Fonction d'abonnement exportée pour être réutilisée partout (ex: cloche de notif, profil, bannière)
 export async function subscribeUserToPush(
+  options?: SubscribeOptions
+): Promise<{ success: boolean; message?: string }> {
+  if (options?.silent) {
+    if (!silentSyncInFlight) {
+      silentSyncInFlight = doSubscribeUserToPush(options).finally(() => {
+        silentSyncInFlight = null;
+      });
+    }
+    return silentSyncInFlight;
+  }
+  return doSubscribeUserToPush(options);
+}
+
+async function doSubscribeUserToPush(
   options?: SubscribeOptions
 ): Promise<{ success: boolean; message?: string }> {
   if (typeof window === "undefined" || !("Notification" in window) || !("serviceWorker" in navigator)) {
@@ -49,7 +79,7 @@ export async function subscribeUserToPush(
       await navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
     }
     const registration = await navigator.serviceWorker.ready;
-    const convertedKey = urlBase64ToUint8Array(getVapidPublicKey());
+    const convertedKey = urlBase64ToUint8Array(await getVapidPublicKey());
 
     let subscription = await registration.pushManager.getSubscription();
 
@@ -217,35 +247,11 @@ export function PwaManager() {
     // 1. Enregistrement du Service Worker
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker
-        .register("/sw.js")
-        .then(async (registration) => {
+        .register("/sw.js", { scope: "/" })
+        .then((registration) => {
+          // La synchronisation de l'abonnement push est faite par subscribeUserToPush({ silent: true })
+          // une fois la session chargée (elle vérifie aussi que la clé VAPID correspond).
           registration.update().catch(() => {});
-
-          // Si les notifications sont déjà accordées, synchroniser discrètement l'abonnement
-          if ("Notification" in window && Notification.permission === "granted") {
-            try {
-              const convertedKey = urlBase64ToUint8Array(getVapidPublicKey());
-              let sub = await registration.pushManager.getSubscription();
-              if (!sub) {
-                sub = await registration.pushManager.subscribe({
-                  userVisibleOnly: true,
-                  applicationServerKey: convertedKey as unknown as BufferSource,
-                });
-              }
-              const subJson = sub.toJSON();
-              if (subJson.endpoint && subJson.keys?.p256dh && subJson.keys?.auth) {
-                await savePushSubscription(
-                  {
-                    endpoint: subJson.endpoint,
-                    keys: { p256dh: subJson.keys.p256dh, auth: subJson.keys.auth },
-                  },
-                  navigator.userAgent
-                );
-              }
-            } catch {
-              // Échec silencieux de la synchronisation d'arrière-plan
-            }
-          }
         })
         .catch((error) => {
           console.warn("[PWA] Erreur enregistrement SW:", error);

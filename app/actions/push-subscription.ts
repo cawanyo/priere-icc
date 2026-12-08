@@ -3,7 +3,7 @@
 import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/app/api/auth/[...nextauth]/route";
-import { sendWebPushToUser } from "@/lib/web-push";
+import { sendWebPushToUser, getVapidPublicKey } from "@/lib/web-push";
 
 interface PushSubscriptionInput {
   endpoint: string;
@@ -11,6 +11,11 @@ interface PushSubscriptionInput {
     p256dh: string;
     auth: string;
   };
+}
+
+// Clé publique VAPID utilisée par le serveur : le client s'abonne avec exactement la même clé
+export async function getPushPublicKey() {
+  return getVapidPublicKey();
 }
 
 // Enregistrer ou mettre à jour l'abonnement Push de l'appareil de l'utilisateur
@@ -109,11 +114,18 @@ export async function sendTestPushNotification(customBody?: string, customTitle?
   const title = customTitle || "Ministère de la Prière ICC";
   const body = customBody || "Notifications acceptées";
 
-  await sendWebPushToUser(userId, {
+  const result = await sendWebPushToUser(userId, {
     title,
     body,
     url: "/dashboard",
   });
 
-  return { success: true, message: "Notification de test envoyée !" };
+  if (result.total === 0) {
+    return { success: false, error: "Aucun appareil enregistré. Activez d'abord les notifications sur cet appareil." };
+  }
+  if (result.sent === 0) {
+    return { success: false, error: "L'envoi a échoué. Réactivez les notifications sur cet appareil puis réessayez." };
+  }
+
+  return { success: true, message: `Notification envoyée sur ${result.sent} appareil(s).` };
 }

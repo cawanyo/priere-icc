@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import webpush from "web-push";
 import { prisma } from "@/lib/prisma";
 
@@ -16,6 +17,7 @@ const DEFAULT_VAPID_PRIVATE_KEY =
 const DEFAULT_VAPID_SUBJECT = "mailto:contact@priere-icc.com";
 
 let isVapidConfigured = false;
+let resolvedPublicKey: string | null = null;
 
 function cleanString(val: string | undefined): string {
   if (!val) return "";
@@ -32,23 +34,48 @@ function isValidVapidPublicKey(key: string): boolean {
   }
 }
 
+// Vérifie que la clé privée correspond bien à la clé publique (sinon Apple/Google renvoient 403)
+function isMatchingVapidPair(publicKey: string, privateKey: string): boolean {
+  try {
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.setPrivateKey(Buffer.from(privateKey, "base64url"));
+    return ecdh.getPublicKey().toString("base64url") === publicKey;
+  } catch {
+    return false;
+  }
+}
+
+// Choisit la paire VAPID de façon atomique : soit la paire de l'environnement (si complète et cohérente),
+// soit la paire par défaut. On ne mélange jamais une clé publique d'une paire avec la clé privée d'une autre.
+function resolveVapidPair(): { publicKey: string; privateKey: string } {
+  const envPublic = cleanString(process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY);
+  const envPrivate = cleanString(process.env.VAPID_PRIVATE_KEY);
+
+  if (isValidVapidPublicKey(envPublic) && envPrivate && isMatchingVapidPair(envPublic, envPrivate)) {
+    return { publicKey: envPublic, privateKey: envPrivate };
+  }
+
+  if (envPublic || envPrivate) {
+    console.warn(
+      "[WebPush] Paire VAPID de l'environnement incomplète ou incohérente : utilisation de la paire par défaut."
+    );
+  }
+  return { publicKey: DEFAULT_VAPID_PUBLIC_KEY, privateKey: DEFAULT_VAPID_PRIVATE_KEY };
+}
+
+// Clé publique réellement utilisée pour signer : le client DOIT s'abonner avec celle-ci
+export function getVapidPublicKey(): string {
+  if (!resolvedPublicKey) resolvedPublicKey = resolveVapidPair().publicKey;
+  return resolvedPublicKey;
+}
+
 // Initialisation paresseuse (lazy) pour éviter toute erreur au chargement des modules lors du build Next.js
 function ensureVapidConfigured(): boolean {
   if (isVapidConfigured) return true;
 
-  let publicKey = cleanString(process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY);
-  let privateKey = cleanString(process.env.VAPID_PRIVATE_KEY);
-  let subject = cleanString(process.env.VAPID_SUBJECT) || DEFAULT_VAPID_SUBJECT;
-
-  // Si la clé publique n'est pas valide ou absente, basculer sur la clé par défaut
-  if (!isValidVapidPublicKey(publicKey)) {
-    publicKey = DEFAULT_VAPID_PUBLIC_KEY;
-  }
-
-  // Si la clé privée est absente ou tronquée, basculer sur la clé par défaut
-  if (!privateKey || privateKey.length < 30) {
-    privateKey = DEFAULT_VAPID_PRIVATE_KEY;
-  }
+  const { publicKey, privateKey } = resolveVapidPair();
+  resolvedPublicKey = publicKey;
+  const subject = cleanString(process.env.VAPID_SUBJECT) || DEFAULT_VAPID_SUBJECT;
 
   try {
     webpush.setVapidDetails(subject, publicKey, privateKey);
@@ -60,11 +87,25 @@ function ensureVapidConfigured(): boolean {
   }
 }
 
+export interface WebPushResult {
+  total: number;
+  sent: number;
+  failed: number;
+}
+
+// Codes indiquant un abonnement inutilisable : 404/410 = expiré/révoqué,
+// 403 = abonnement créé avec une autre clé VAPID (il sera recréé à la prochaine ouverture de l'app)
+const DEAD_SUBSCRIPTION_CODES = new Set([403, 404, 410]);
+
 // Envoyer une notification Push native à un utilisateur spécifique (sur tous ses appareils enregistrés)
-export async function sendWebPushToUser(userId: string, payload: WebPushPayload) {
+export async function sendWebPushToUser(
+  userId: string,
+  payload: WebPushPayload
+): Promise<WebPushResult> {
+  const result: WebPushResult = { total: 0, sent: 0, failed: 0 };
   if (!ensureVapidConfigured()) {
     console.warn("[WebPush] VAPID non configuré, notification ignorée.");
-    return;
+    return result;
   }
 
   try {
@@ -72,7 +113,8 @@ export async function sendWebPushToUser(userId: string, payload: WebPushPayload)
       where: { userId },
     });
 
-    if (subscriptions.length === 0) return;
+    result.total = subscriptions.length;
+    if (subscriptions.length === 0) return result;
 
     const notificationPayload = JSON.stringify({
       title: payload.title,
@@ -100,11 +142,14 @@ export async function sendWebPushToUser(userId: string, payload: WebPushPayload)
           notificationPayload,
           pushOptions
         );
+        result.sent++;
       } catch (err: unknown) {
+        result.failed++;
         const error = err as { statusCode?: number; body?: string };
-        // Nettoyer uniquement si l'abonnement est explicitement révoqué ou expiré côté FCM/APNS (410 Gone ou 404 Not Found)
-        if (error.statusCode === 410 || error.statusCode === 404) {
-          console.log(`[WebPush] Abonnement expiré supprimé: ${sub.id}`);
+        if (error.statusCode && DEAD_SUBSCRIPTION_CODES.has(error.statusCode)) {
+          console.log(
+            `[WebPush] Abonnement inutilisable supprimé: ${sub.id} (code ${error.statusCode}) ${error.body ?? ""}`
+          );
           await prisma.pushSubscription.delete({ where: { id: sub.id } }).catch(() => {});
         } else {
           console.error(`[WebPush] Erreur d'envoi pour sub ${sub.id} (code ${error.statusCode}):`, err);
@@ -116,6 +161,7 @@ export async function sendWebPushToUser(userId: string, payload: WebPushPayload)
   } catch (error) {
     console.error("[WebPush] Erreur sendWebPushToUser:", error);
   }
+  return result;
 }
 
 // Envoyer une notification Push native à tous les utilisateurs abonnés
@@ -157,7 +203,7 @@ export async function sendWebPushToAll(payload: WebPushPayload) {
         );
       } catch (err: unknown) {
         const error = err as { statusCode?: number };
-        if (error.statusCode === 410 || error.statusCode === 404) {
+        if (error.statusCode && DEAD_SUBSCRIPTION_CODES.has(error.statusCode)) {
           await prisma.pushSubscription.delete({ where: { id: sub.id } }).catch(() => {});
         }
       }
